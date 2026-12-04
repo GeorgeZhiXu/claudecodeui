@@ -27,7 +27,7 @@ jobs:
           command_timeout: 10m
           script: |
             set -e
-            export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node 2>/dev/null | tail -1)/bin:$PATH"
+            export PATH="/Users/xuzhi/prod/runtime/node/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
             PROD_DIR="/Users/xuzhi/prod/claudecodeui"
             GATEWAY_DIR="/Users/xuzhi/prod/gateway"
@@ -65,10 +65,8 @@ jobs:
             # Build frontend (VITE_BASE_PATH must be set at build time for correct asset paths)
             VITE_BASE_PATH=/claudeui/ VITE_IS_PLATFORM=true npm run build
 
-            # Restart PM2 process
-            pm2 delete claude-code-ui 2>/dev/null || true
-            pm2 start "$GATEWAY_DIR/pm2.d/claude-code-ui.config.js"
-            pm2 save
+            # The gateway owns this app's PM2 definition and nginx route (gateway AGENTS.md); restart from it.
+            "$GATEWAY_DIR/scripts/reload-app.sh" claude-code-ui
 
             # Health check
             sleep 3
