@@ -2,6 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 
 import { api } from '../utils/api';
+import { clearQueuedMessage } from '../components/chat/utils/chatStorage';
+import {
+  clearComposerDraftsForProject,
+  clearComposerDraftsForSession,
+} from '../components/chat/utils/composerDrafts';
 import type { ServerEvent } from '../contexts/WebSocketContext';
 import type {
   AppTab,
@@ -1005,6 +1010,10 @@ export function useProjectsState({
   const handleSessionDelete = useCallback(
     (sessionIdToDelete: string) => {
       clearSessionAttention(sessionIdToDelete);
+      // The conversation is gone: its unsent and queued drafts must not
+      // linger or be dispatched later.
+      clearComposerDraftsForSession(sessionIdToDelete);
+      clearQueuedMessage(sessionIdToDelete);
 
       if (selectedSession?.id === sessionIdToDelete) {
         setSelectedSession(null);
@@ -1119,6 +1128,7 @@ export function useProjectsState({
   // after the migration away from folder-derived project names.
   const handleProjectDelete = useCallback(
     (projectId: string) => {
+      clearComposerDraftsForProject(projectId);
       if (selectedProject?.projectId === projectId) {
         setSelectedProject(null);
         setSelectedSession(null);

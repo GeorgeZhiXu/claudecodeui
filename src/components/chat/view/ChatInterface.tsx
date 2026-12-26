@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDownIcon } from 'lucide-react';
+import { useParams } from 'react-router-dom';
 
+import { useAuth } from '../../../contexts/AuthContext';
 import { useTasksSettings } from '../../../contexts/TasksSettingsContext';
 import { useWebSocket } from '../../../contexts/WebSocketContext';
 import PermissionContext from '../../../contexts/PermissionContext';
@@ -40,6 +42,9 @@ function ChatInterface({
   const { tasksEnabled, isTaskMasterInstalled } = useTasksSettings();
   const { subscribe } = useWebSocket();
   const { t } = useTranslation('chat');
+  const { user } = useAuth();
+  const { sessionId: routeSessionId } = useParams<{ sessionId?: string }>();
+  const draftOwnerId = user?.id ?? user?.username ?? null;
 
   const sessionStore = useSessionStore();
   const streamTimerRef = useRef<number | null>(null);
@@ -181,6 +186,9 @@ function ChatInterface({
     queuedDraft,
     editQueuedDraft,
     deleteQueuedDraft,
+    unassignedDraft,
+    placeUnassignedDraft,
+    discardUnassignedDraft,
     handleVoiceTranscript,
     handleInputChange,
     handleKeyDown,
@@ -201,6 +209,8 @@ function ChatInterface({
     selectedProject,
     selectedSession,
     currentSessionId,
+    draftOwnerId: typeof draftOwnerId === 'string' || typeof draftOwnerId === 'number' ? draftOwnerId : null,
+    routeSessionId: routeSessionId ?? null,
     provider,
     permissionMode,
     cyclePermissionMode,
@@ -439,6 +449,9 @@ function ChatInterface({
           queuedDraft={queuedDraft}
           onEditQueuedDraft={editQueuedDraft}
           onDeleteQueuedDraft={deleteQueuedDraft}
+          unassignedDraft={unassignedDraft}
+          onPlaceUnassignedDraft={placeUnassignedDraft}
+          onDiscardUnassignedDraft={discardUnassignedDraft}
           attachedFiles={attachedFiles}
           onRemoveAttachment={(index) =>
             setAttachedFiles((previous) =>

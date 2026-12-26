@@ -36,6 +36,7 @@ import VoiceInputButton from './VoiceInputButton';
 import PermissionRequestsBanner from './PermissionRequestsBanner';
 import TokenUsageSummary from './TokenUsageSummary';
 import QueuedMessageCard from './QueuedMessageCard';
+import UnassignedDraftCard from './UnassignedDraftCard';
 import ComposerModelMenu from './ComposerModelMenu';
 import ComposerPermissionMenu from './ComposerPermissionMenu';
 
@@ -86,6 +87,10 @@ interface ChatComposerProps {
   queuedDraft: QueuedDraft | null;
   onEditQueuedDraft: () => void;
   onDeleteQueuedDraft: () => void;
+  /** Pre-v2 project-wide draft awaiting explicit placement, or ''. */
+  unassignedDraft?: string;
+  onPlaceUnassignedDraft?: () => void;
+  onDiscardUnassignedDraft?: () => void;
   attachedFiles: File[];
   onRemoveAttachment: (index: number) => void;
   uploadingFiles: Map<string, number>;
@@ -150,6 +155,9 @@ export default function ChatComposer({
   queuedDraft,
   onEditQueuedDraft,
   onDeleteQueuedDraft,
+  unassignedDraft = '',
+  onPlaceUnassignedDraft,
+  onDiscardUnassignedDraft,
   attachedFiles,
   onRemoveAttachment,
   uploadingFiles,
@@ -281,6 +289,14 @@ export default function ChatComposer({
             handleGrantToolPermission={handleGrantToolPermission}
           />
         </div>
+      )}
+
+      {unassignedDraft.trim() && onPlaceUnassignedDraft && onDiscardUnassignedDraft && (
+        <UnassignedDraftCard
+          content={unassignedDraft}
+          onPlace={onPlaceUnassignedDraft}
+          onDiscard={onDiscardUnassignedDraft}
+        />
       )}
 
       {queuedDraft && (

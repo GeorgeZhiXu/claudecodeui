@@ -137,6 +137,12 @@
       "willSend": "将在当前完成后发送",
       "edit": "编辑排队消息",
       "delete": "删除排队消息"
+    },
+    "unassignedDraft": {
+      "label": "未归属的草稿",
+      "notice": "此草稿保存于按会话保存草稿之前，未关联到当前会话。",
+      "place": "插入到当前会话",
+      "discard": "丢弃"
     }
   },
   "providerSelection": {

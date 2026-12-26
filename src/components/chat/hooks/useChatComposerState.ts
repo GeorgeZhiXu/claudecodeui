@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
   ChangeEvent,
   ClipboardEvent,
@@ -21,6 +21,13 @@ import {
   writeQueuedMessage,
   type QueuedSendOptions,
 } from '../utils/chatStorage';
+import {
+  clearUnassignedDraft,
+  composerDraftKey,
+  joinDraftText,
+  readUnassignedDraft,
+  unassignedDraftKey,
+} from '../utils/composerDrafts';
 import type {
   ChatAttachment,
   ChatMessage,
@@ -33,11 +40,25 @@ import { escapeRegExp } from '../utils/chatFormatting';
 
 import { useFileMentions } from './useFileMentions';
 import { type SlashCommand, useSlashCommands } from './useSlashCommands';
+import { useScopedComposerDraft } from './useScopedComposerDraft';
 
 interface UseChatComposerStateArgs {
   selectedProject: Project | null;
   selectedSession: ProjectSession | null;
   currentSessionId: string | null;
+  /**
+   * Stable id of the signed-in user. Drafts are scoped by user + project +
+   * session, so no draft is shown until the user is known.
+   */
+  draftOwnerId?: string | number | null;
+  /**
+   * Session id from the `/session/:sessionId` route (null on `/`). The route
+   * is what the user navigated to, so it decides which conversation's draft
+   * the composer shows: it is already set on a direct link or reload before
+   * `selectedSession` resolves, and it is already cleared when the user leaves
+   * a session while `currentSessionId` still names the old one.
+   */
+  routeSessionId?: string | null;
   provider: LLMProvider;
   permissionMode: PermissionMode | string;
   cyclePermissionMode: () => void;
@@ -232,6 +253,8 @@ export function useChatComposerState({
   selectedProject,
   selectedSession,
   currentSessionId,
+  draftOwnerId = null,
+  routeSessionId = null,
   provider,
   permissionMode,
   cyclePermissionMode,
@@ -254,14 +277,25 @@ export function useChatComposerState({
   setIsUserScrolledUp,
   setPendingPermissionRequests,
 }: UseChatComposerStateArgs) {
-  const [input, setInput] = useState(() => {
-    if (typeof window !== 'undefined' && selectedProject) {
-      // Draft inputs are keyed by the DB projectId so per-project drafts
-      // survive display-name changes.
-      return safeLocalStorage.getItem(`draft_input_${selectedProject.projectId}`) || '';
-    }
-    return '';
+  const selectedProjectId = selectedProject?.projectId;
+  // Which conversation the composer text belongs to: the routed session, or
+  // the selected one when the app shows a session without routing to it.
+  // Deliberately not `currentSessionId`, which lags behind navigation (it
+  // still names the old session for a render after "New Session").
+  const draftSessionId = routeSessionId || selectedSession?.id || null;
+  const draftSessionIdRef = useRef(draftSessionId);
+  draftSessionIdRef.current = draftSessionId;
+  const draftKey = composerDraftKey({
+    userId: draftOwnerId,
+    projectId: selectedProjectId,
+    sessionId: draftSessionId,
   });
+  const {
+    input,
+    setInput,
+    clearDraftFor,
+    ownerKeyRef: draftOwnerKeyRef,
+  } = useScopedComposerDraft(draftKey);
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState<Map<string, number>>(new Map());
   const [fileErrors, setFileErrors] = useState<Map<string, string>>(new Map());
@@ -279,7 +313,6 @@ export function useChatComposerState({
     ) => Promise<void>) | null
   >(null);
   const inputValueRef = useRef(input);
-  const selectedProjectId = selectedProject?.projectId;
   // Prefer the stable backend-allocated id (selectedSession.id) but fall back
   // to currentSessionId for a just-established session that hasn't been
   // handed back to the parent's `selectedSession` prop yet.
@@ -396,13 +429,17 @@ export function useChatComposerState({
         handleSubmitRef.current(createFakeSubmitEvent());
       }
     }, 0);
-  }, [addMessage]);
+  }, [addMessage, setInput]);
 
   const executeCommand = useCallback(
     async (command: SlashCommand, rawInput?: string, options?: { preserveInput?: boolean }) => {
       if (!command || !selectedProject) {
         return;
       }
+
+      // The conversation the command was issued from. Its result must not be
+      // applied to a different conversation the user opened meanwhile.
+      const commandDraftKey = draftOwnerKeyRef.current;
 
       try {
         const effectiveInput = rawInput ?? input;
@@ -446,13 +483,21 @@ export function useChatComposerState({
         }
 
         const result = (await response.json()) as CommandExecutionResult;
+        const stillInIssuingConversation = draftOwnerKeyRef.current === commandDraftKey;
         if (result.type === 'builtin') {
           handleBuiltInCommand(result);
           if (!options?.preserveInput) {
-            setInput('');
-            inputValueRef.current = '';
+            clearDraftFor(commandDraftKey);
+            if (stillInIssuingConversation) {
+              inputValueRef.current = '';
+            }
           }
         } else if (result.type === 'custom') {
+          if (!stillInIssuingConversation) {
+            // A custom command expands into a prompt and submits it; doing
+            // that now would send it to the wrong conversation.
+            return;
+          }
           await handleCustomCommand(result);
         }
       } catch (error) {
@@ -466,8 +511,10 @@ export function useChatComposerState({
       }
     },
     [
+      clearDraftFor,
       currentProviderModel,
       currentSessionId,
+      draftOwnerKeyRef,
       handleBuiltInCommand,
       handleCustomCommand,
       input,
@@ -671,6 +718,21 @@ export function useChatComposerState({
       queuedSubmission?: QueuedDraft,
     ) => {
       event.preventDefault();
+      // The conversation whose draft is being sent. Async steps below may
+      // finish after the user switched conversations; clearing must then hit
+      // this draft, never the one now on screen.
+      const submitDraftKey = draftOwnerKeyRef.current;
+      const clearSubmittedDraft = () => {
+        if (queuedSubmission) {
+          // Queued messages live in their own slot; the ordinary draft the
+          // user may be typing meanwhile is not part of this send.
+          return;
+        }
+        clearDraftFor(submitDraftKey);
+        if (draftOwnerKeyRef.current === submitDraftKey) {
+          inputValueRef.current = '';
+        }
+      };
       const currentInput = queuedSubmission?.content ?? inputValueRef.current;
       const currentAttachments = queuedSubmission?.attachments ?? attachedFiles;
       const previouslyUploadedAttachments = queuedSubmission?.uploadedAttachments ?? [];
@@ -683,6 +745,22 @@ export function useChatComposerState({
         || !selectedProject
       ) {
         return;
+      }
+
+      // A draft is only ever sent to the conversation it was written for. If
+      // the send target and the draft's conversation disagree (the routed
+      // session has not loaded yet, or navigation is mid-flight), keep the
+      // draft instead of starting a new conversation or hitting another one.
+      if (!queuedSubmission) {
+        const sendTargetSessionId = selectedSession?.id || currentSessionId || null;
+        if (sendTargetSessionId !== draftSessionIdRef.current) {
+          addMessage({
+            type: 'error',
+            content: 'This conversation is still loading. Your draft is kept; send it again once the conversation appears.',
+            timestamp: new Date(),
+          });
+          return;
+        }
       }
 
       // A turn is already in flight: stash this message instead of sending it.
@@ -734,6 +812,9 @@ export function useChatComposerState({
         // was running, persist/send against the session where Queue was
         // pressed rather than putting the draft into the newly opened chat.
         if (queuedSessionKey && sessionKeyRef.current !== queuedSessionKey) {
+          // The text now lives in that session's queue (or was just sent);
+          // drop it from that session's ordinary draft only.
+          clearDraftFor(submitDraftKey);
           if (
             processingSessionsRef.current
             && !processingSessionsRef.current.has(queuedSessionKey)
@@ -755,8 +836,7 @@ export function useChatComposerState({
 
         queuedDraftSessionRef.current = queuedSessionKey;
         setQueuedDraft(durableDraft);
-        setInput('');
-        inputValueRef.current = '';
+        clearSubmittedDraft();
         setAttachedFiles([]);
         setUploadingFiles(new Map());
         setFileErrors(new Map());
@@ -765,8 +845,6 @@ export function useChatComposerState({
         if (textareaRef.current) {
           textareaRef.current.style.height = 'auto';
         }
-        // selectedProject is guaranteed by the guard at the top of handleSubmit.
-        safeLocalStorage.removeItem(`draft_input_${selectedProject.projectId}`);
         return;
       }
 
@@ -790,9 +868,16 @@ export function useChatComposerState({
               } as SlashCommand)
             : undefined);
         if (matchedCommand && matchedCommand.type !== 'skill') {
-          executeCommand(matchedCommand, isHelpAlias ? '/help' : commandInput);
-          setInput('');
-          inputValueRef.current = '';
+          executeCommand(
+            matchedCommand,
+            isHelpAlias ? '/help' : commandInput,
+            // A queued command must not clear the ordinary draft.
+            queuedSubmission ? { preserveInput: true } : undefined,
+          );
+          if (queuedSubmission) {
+            return;
+          }
+          clearSubmittedDraft();
           setAttachedFiles([]);
           setUploadingFiles(new Map());
           setFileErrors(new Map());
@@ -916,8 +1001,11 @@ export function useChatComposerState({
         },
       });
 
-      setInput('');
-      inputValueRef.current = '';
+      if (queuedSubmission) {
+        return;
+      }
+
+      clearSubmittedDraft();
       resetCommandMenuState();
       setAttachedFiles([]);
       setUploadingFiles(new Map());
@@ -927,14 +1015,15 @@ export function useChatComposerState({
       if (textareaRef.current) {
         textareaRef.current.style.height = 'auto';
       }
-
-      safeLocalStorage.removeItem(`draft_input_${selectedProject.projectId}`);
     },
     [
       selectedSession,
       attachedFiles,
       buildSendOptions,
+      clearDraftFor,
       currentSessionId,
+      draftOwnerKeyRef,
+      draftSessionIdRef,
       executeCommand,
       isLoading,
       onSessionProcessing,
@@ -990,25 +1079,27 @@ export function useChatComposerState({
         setQueuedDraft(null);
         return;
       }
+      // Send the queued message from its own slot. The ordinary composer
+      // draft (which the user may have kept typing) is left untouched.
       setQueuedDraft(null);
-      setInput(queuedDraft.content);
-      inputValueRef.current = queuedDraft.content;
-      setAttachedFiles(queuedDraft.attachments);
       handleSubmitRef.current?.(createFakeSubmitEvent(), queuedDraft);
     }, delay);
     return () => clearTimeout(timer);
-  }, [isLoading, queuedDraft, sessionKey, setInput]);
+  }, [isLoading, queuedDraft, sessionKey]);
 
   const editQueuedDraft = useCallback(() => {
     if (!queuedDraft) {
       return;
     }
     setQueuedDraft(null);
-    setInput(queuedDraft.content);
-    inputValueRef.current = queuedDraft.content;
-    setAttachedFiles(queuedDraft.attachments);
+    // Merge rather than replace, so editing a queued message never discards
+    // text the user typed in the composer meanwhile.
+    const next = joinDraftText(queuedDraft.content, inputValueRef.current);
+    setInput(next);
+    inputValueRef.current = next;
+    setAttachedFiles((previous) => [...queuedDraft.attachments, ...previous]);
     textareaRef.current?.focus();
-  }, [queuedDraft]);
+  }, [queuedDraft, setInput]);
 
   const deleteQueuedDraft = useCallback(() => {
     setQueuedDraft(null);
@@ -1025,32 +1116,44 @@ export function useChatComposerState({
     if (send) handleSubmitRef.current?.(createFakeSubmitEvent());
   }, [setInput]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     inputValueRef.current = input;
   }, [input]);
 
-  useEffect(() => {
-    if (!selectedProjectId) {
-      return;
-    }
-    const savedInput = safeLocalStorage.getItem(`draft_input_${selectedProjectId}`) || '';
-    setInput((previous) => {
-      const next = previous === savedInput ? previous : savedInput;
-      inputValueRef.current = next;
-      return next;
-    });
-  }, [selectedProjectId]);
+  // A pre-v2 project-wide draft has no session identity. It is offered as an
+  // "unassigned" draft for the user to place explicitly, never attached to
+  // whichever conversation happens to be open.
+  const unassignedKey = unassignedDraftKey(draftOwnerId, selectedProjectId);
+  const [unassignedDraft, setUnassignedDraft] = useState<{ key: string | null; text: string }>(() => ({
+    key: unassignedKey,
+    text: readUnassignedDraft(draftOwnerId, selectedProjectId),
+  }));
+  let visibleUnassignedDraft = unassignedDraft;
+  if (unassignedDraft.key !== unassignedKey) {
+    visibleUnassignedDraft = {
+      key: unassignedKey,
+      text: readUnassignedDraft(draftOwnerId, selectedProjectId),
+    };
+    setUnassignedDraft(visibleUnassignedDraft);
+  }
 
-  useEffect(() => {
-    if (!selectedProjectId) {
+  const placeUnassignedDraft = useCallback(() => {
+    const text = visibleUnassignedDraft.text;
+    if (!text.trim() || !draftKey) {
       return;
     }
-    if (input !== '') {
-      safeLocalStorage.setItem(`draft_input_${selectedProjectId}`, input);
-    } else {
-      safeLocalStorage.removeItem(`draft_input_${selectedProjectId}`);
-    }
-  }, [input, selectedProjectId]);
+    const next = joinDraftText(inputValueRef.current, text);
+    setInput(next);
+    inputValueRef.current = next;
+    clearUnassignedDraft(draftOwnerId, selectedProjectId);
+    setUnassignedDraft({ key: unassignedKey, text: '' });
+    textareaRef.current?.focus();
+  }, [draftKey, draftOwnerId, selectedProjectId, setInput, unassignedKey, visibleUnassignedDraft.text]);
+
+  const discardUnassignedDraft = useCallback(() => {
+    clearUnassignedDraft(draftOwnerId, selectedProjectId);
+    setUnassignedDraft({ key: unassignedKey, text: '' });
+  }, [draftOwnerId, selectedProjectId, unassignedKey]);
 
   // Persist the queued draft under its session's key. Must be defined BEFORE
   // the swap effect below: on a session switch there is one commit where
@@ -1125,7 +1228,7 @@ export function useChatComposerState({
 
       handleCommandInputChange(newValue, cursorPos);
     },
-    [handleCommandInputChange, resetCommandMenuState, setCursorPosition],
+    [handleCommandInputChange, resetCommandMenuState, setCursorPosition, setInput],
   );
 
   const handleKeyDown = useCallback(
@@ -1195,7 +1298,7 @@ export function useChatComposerState({
       textareaRef.current.focus();
     }
     setIsTextareaExpanded(false);
-  }, [resetCommandMenuState]);
+  }, [resetCommandMenuState, setInput]);
 
   const handleAbortSession = useCallback(() => {
     if (!canAbortSession) {
@@ -1297,6 +1400,9 @@ export function useChatComposerState({
     queuedDraft,
     editQueuedDraft,
     deleteQueuedDraft,
+    unassignedDraft: visibleUnassignedDraft.text,
+    placeUnassignedDraft,
+    discardUnassignedDraft,
     handleVoiceTranscript,
     handleInputChange,
     handleKeyDown,
